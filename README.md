@@ -1,100 +1,219 @@
 # HTTPInsert
 
-A library written for finding insertion points in HTTP requests and injecting payloads.
+A Python library for finding insertion points in HTTP requests and injecting payloads into any part of them — method, path, query, headers (including duplicate keys), cookies, and structured bodies (form, JSON, XML, multipart) — with a Hackvertor-style codec pipeline for encoded sections like SAML.
 
-- [Disclaimer](https://github.com/WillIWas123/HTTPInsert#disclaimer)
-- [About](https://github.com/WillIWas123/HTTPInsert#about)
-- [Installation](https://github.com/WillIWas123/HTTPInsert#installation)
-- [Example usage](https://github.com/WillIWas123/HTTPInsert#example-usage)
-- [Custom insertion points](https://github.com/WillIWas123/HTTPInsert#custom-insertion-points)
-- [Todo](https://github.com/WillIWas123/HTTPInsert#todo)
+## Install
 
+```
+pip install httpinsert
+```
+
+Requires Python 3.9+.
+
+## Quick start
+
+```python
+from httpinsert import raw_request, find_insertion_points
+
+req = raw_request("https", b"""GET /search?q=hi&lang=en HTTP/1.1
+Host: example.com
+User-Agent: demo
+""")
+
+for ip in find_insertion_points(req, location="query", default=True):
+    ins = ip.insert("payload", req, format=True)
+    resp = req.send(insertions=[ins])
+    print(ip, "->", resp)
+```
+
+`default=True` returns value-only insertion points, excluding key-name points and new-param slots. Drop it to get everything.
+
+## Core concepts
+
+| Concept | Description |
+|---------|-------------|
+| `Request` | Mutable holder for method, URL, headers, body, host and version. Insertions always run on a `copy()`. |
+| `Location` | A strategy that finds insertion points and applies a value to one. Subclass to add your own. |
+| `LocationRegistry` | An ordered set of locations. A shared `DEFAULT` is used unless you pass your own. |
+| `InsertionPoint` | An addressable spot in the request (query value, duplicate header, XML attribute, whole body, etc.). |
+| `Insertion` | An insertion point bound to a payload, ready to apply or send. |
+| `codecs` / tags | Reversible `bytes -> bytes` transforms, composed with Hackvertor-style `<@base64><@deflate>...` tags. |
+| `Transport` | Turns a `Request` into a `Response`. Default uses `requests`; swap for sockets, httpx or HTTP/2. |
+
+## Locations
+
+Built-in locations that can be targeted with `find_insertion_points(req, location=...)`:
+
+- **`query`** — query string parameters
+- **`path`** — URL path segments
+- **`headers`** — header values and names
+- **`cookies`** — cookie values
+- **`body`** — form fields, JSON keys/values, XML elements/attributes, multipart fields (dispatched by Content-Type)
+- **`method`** — the HTTP method
+- **`sni`** — TLS Server Name Indication
+- **`version`** — HTTP version string
+- **`manual`** — `FUZZ` markers placed anywhere in the request
+
+## Filtering insertion points
+
+```python
+find_insertion_points(req, location="headers")                # all header points
+find_insertion_points(req, location="query", key="q")         # specific parameter
+find_insertion_points(req, location="query", key_param=True)  # fuzz param names
+find_insertion_points(req, location="query", new_param=True)  # add new params
+find_insertion_points(req, location="body", full=True)        # replace the whole body
+```
+
+## Duplicate headers
+
+Headers are stored as an ordered multidict — same-name headers are kept as separate entries, not folded into a comma-joined value.
+
+```python
+from httpinsert import Headers
+
+h = Headers()
+h.add("X-Forwarded-For", "10.0.0.1")
+h.add("X-Forwarded-For", "10.0.0.2")
+
+h.get_all("X-Forwarded-For")  # ['10.0.0.1', '10.0.0.2']
+list(h.items())                # two separate entries
+```
+
+Each occurrence is its own insertion point (by `index`), so you can target the second `X-Forwarded-For` specifically.
+
+## Adding new parameters
+
+```python
+from httpinsert import find_insertion_points, apply_insertions
+
+slot = find_insertion_points(req, location="query", new_param=True)[0]
+new = apply_insertions(req, [
+    slot.insert(("debug", "1")),
+    slot.insert(("admin", "true")),
+])
+# ...&debug=1&admin=true
+```
+
+Works for headers, cookies, form, JSON and XML new-param slots too.
+
+## Structured bodies
+
+The body location dispatches on `Content-Type`. Every field becomes a value point (and a key point for renaming); nested structures are flattened into readable paths.
+
+```python
+# JSON: {"user": {"name": "bob"}, "tags": ["x", "y"]}
+# keys: user.name, tags[0], tags[1]
+
+# XML: elements addressed by document order
+# keys: Issuer[2]/text(), AuthnRequest[0]/@ID
+```
+
+## FUZZ markers
+
+Place `FUZZ` anywhere in the request — each occurrence becomes its own insertion point.
+
+```python
+req = raw_request("https", b"GET /api/FUZZ/users?role=FUZZ HTTP/1.1\nHost: x\n\n")
+pts = find_insertion_points(req, location="manual")
+
+# Sniper: one marker per request, the rest are removed
+apply_insertions(req, [pts[0].insert("value")])
+
+# All markers at once
+apply_insertions(req, [ip.insert(f"P{i}") for i, ip in enumerate(pts)])
+```
+
+Markers you don't fill are removed automatically — a payload containing `FUZZ` is never re-substituted.
+
+## Codec tags
+
+Hackvertor-style tags for encoding/decoding. Tags nest and evaluate inside-out; prefix with `d_` to decode.
+
+```python
+from httpinsert import format_payload
+
+# Decode a SAMLRequest:
+xml = format_payload("<@d_deflate><@d_base64>" + value + "<@/d_base64><@/d_deflate>")
+
+# Re-encode after editing:
+wire = format_payload("<@base64><@deflate>" + edited_xml + "<@/deflate><@/base64>")
+```
+
+Or attach a codec chain to an insertion point:
+
+```python
+ip = ip.with_codec(["base64", "deflate"])  # auto-wraps every payload
+```
+
+Built-in codecs: `base64`, `base64url`, `base64_nopad`, `url`, `url_plus`, `url_all`, `deflate`, `zlib`, `gzip`, `hex`, `html`, `html_all`, `upper`, `lower`.
+
+Register custom codecs:
+
+```python
+from httpinsert import codecs
+codecs.register("rot13",
+    encode=lambda d: bytes((b + 13) % 256 for b in d),
+    decode=lambda d: bytes((b - 13) % 256 for b in d))
+```
+
+## Multi-point fuzzing
+
+`apply_insertions` / `send(insertions=[...])` accept multiple insertions, enabling classic attack modes:
+
+```python
+pts = find_insertion_points(req, location="manual")
+
+# Pitchfork
+for row in zip(usernames, passwords):
+    req.send(insertions=[ip.insert(p) for ip, p in zip(pts, row)])
+
+# Battering ram
+for payload in wordlist:
+    req.send(insertions=[ip.insert(payload) for ip in pts])
+
+# Cluster bomb
+for combo in itertools.product(usernames, passwords):
+    req.send(insertions=[ip.insert(p) for ip, p in zip(pts, combo)])
+```
+
+## Custom locations
+
+```python
+from httpinsert import Location, InsertionPoint, LocationRegistry, find_insertion_points
+
+class Dashes(Location):
+    name = "dashes"
+    def find(self, request):
+        path = urlsplit(request.url).path
+        return [InsertionPoint(self, "dashes", str(i), seg, default=False)
+                for i, seg in enumerate(path.split("-"))]
+    def apply(self, request, ip, value, encode=True):
+        parts = urlsplit(request.url); segs = parts.path.split("-")
+        segs[int(ip.key)] = quote(value) if encode else value
+        request.url = urlunsplit(parts._replace(path="-".join(segs)))
+        return request, request.url
+
+reg = LocationRegistry().register(Dashes())
+find_insertion_points(req, registry=reg)
+```
+
+## Pluggable transport
+
+```python
+from httpinsert import Transport, Response, set_default_transport
+
+class MyTransport(Transport):
+    def send(self, request, **kwargs) -> Response:
+        ...  # raw socket, httpx, HTTP/2, etc.
+        return Response(status=200, headers={}, body=b"...", elapsed_ms=12.3)
+
+set_default_transport(MyTransport())
+```
 
 ## Disclaimer
 
-- This is considered to be a beta release, and may contain bugs and unintentional behavior. Consider yourself warned!
+Beta software for authorised security testing only. You are responsible for how you use it.
 
-## About
+## License
 
-[HTTPInsert](https://github.com/WillIWas123/HTTPInsert) is a library written for finding insertion points in HTTP requests and injecting palyoads. 
-
-
-There are countless scanners parsing for insertion points in their own unique way, some better than others. This is my attempt at making a simple to use library for finding and handling insertion points, making it easier to create new and awesome vulnerabilitiy scanners. 
-
-
-## Installation
-
-```python3 -m pip install httpinsert```
-
-
-## Example usage
-
-```python
-from httpinsert import Location, requests_request
-from httpinsert.insertion_points import InsertionPoint, find_insertion_points
-from requests import Request
-
-requests_req = Request("GET","https://example.com/endpoint?param=value&other=param")
-
-httpinsert_request = requests_request(requests_req)
-
-insertion_points = find_insertion_points(httpinsert_request,default=True,location="Query") # Specifying default=True excludes multiple params such as keys
-
-payload = "SomePayloadToInject"
-for insertion_point in insertion_points:
-    insertion = insertion_point.insert(payload,httpinsert_request,format_payload=True)
-    resp, response_time, error = httpinsert_request.send(insertions=[insertion])
-    print(resp,response_time,error,insertion.full_section) # full_section is the full section after the payload is injected. In this case full_section is the full URL.
-    print(insertion.full_section == resp.request.url) # True
-
-```
-
-
-
-## Custom insertion points
-
-It is possible to create custom logic for finding insertion points and injecting payloads.
-
-
-Here's an example of how to create a new insertion point between all dashes:
-
-```python
-class Dashes(Location):
-    def find_insertion_points(self,request):
-        parsed_url = urlparse(request.url)
-        path = parsed_url.path
-        segments = path.split("-")
-        insertion_points = []
-        for c,segment in enumerate(segments):
-            insertion_points.append(InsertionPoint(self,"dashes", str(c), segment))
-        return insertion_points
-
-    def insert_payload(self,request,insertion_point,payload,default_encoding):
-        if default_encoding is True:
-            if isinstance(payload,str):
-                payload=quote(payload) # Encode the payload
-            else:
-                payload = [quote(i) for i in payload]
-        parsed_url = urlparse(request.url)
-        path = parsed_url.path
-        segments = path.split("-")
-        if int(insertion_point.key) == len(segments):
-            path+=payload
-        else:
-            segments[int(insertion_point.key)] = payload
-            path = "-".join(segments)
-        url = urlunparse(parsed_url._replace(path=path))
-        request.url=url
-        return request,request.url
-
-Dashes() # Important to create the object to include this object in the list of custom insertion points
-```
-
-## Todo
-
-- Properly handle errors
-- Add more content types such as multipart
-- Add support of converting between content types
-- Multiple TODO's are scattered around the code, these will be addressed some time in the future.
-- Consider writing a custom JSON parsing library
-- Consider writing a cusom XML parsing library
+MIT

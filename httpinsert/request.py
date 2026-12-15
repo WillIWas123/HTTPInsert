@@ -1,174 +1,148 @@
-import requests
-import random
-import time
-from urllib.parse import urlparse, parse_qs
-import json
-import http
-import urllib3
-from threading import Lock
-from http.client import HTTPConnection
-from requests.adapters import HTTPAdapter
-from httpinsert import Headers
-from httpinsert.insertion_points import remove_placeholders
-urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
+"""The mutable :class:`Request` and helpers to build one.
 
-requests.utils._validate_header_part = lambda a,b,c: None # Disables verification of header names in requests
-http.client._is_legal_header_name = lambda a:True # Disables verification of header names in urllib3
+A ``Request`` is a plain data holder (method, url, headers, body, host,
+version) plus a ``send`` that defers to a pluggable transport. Insertion logic
+lives elsewhere and always works on a ``copy()`` so the original is untouched.
+"""
 
-class SNIAdapter(HTTPAdapter):
-    """HTTPAdapter that forces the TLS SNI (server_hostname) independently of the URL host."""
+from __future__ import annotations
 
-    def __init__(self, server_hostname=None, **kwargs):
-        self._server_hostname = server_hostname
-        super().__init__(**kwargs)
+from typing import Optional
+from urllib.parse import urlsplit
 
-    def init_poolmanager(self, connections, maxsize, block=False, **pool_kwargs):
-        if self._server_hostname:
-            pool_kwargs["server_hostname"] = self._server_hostname
-        super().init_poolmanager(connections, maxsize, block=block, **pool_kwargs)
+from .headers import Headers
+from .transport import RequestsTransport, Transport
 
-    def proxy_manager_for(self, proxy, **proxy_kwargs):
-        if self._server_hostname:
-            cpk = proxy_kwargs.setdefault("connection_pool_kw", {})
-            cpk["server_hostname"] = self._server_hostname
-        return super().proxy_manager_for(proxy, **proxy_kwargs)
 
-def raw_request(scheme,data):
-    
-    lines = data.split(b"\n")
-    # Keeping version here for future reference when urllib starts supporting HTTP2
-    method, path, version = lines[0].decode().split()
-    
-    headers = Headers()
-    host = None
-    body = None 
-    for c, line in enumerate(lines[1:]):
-        if not line:
-            body = b"\n".join(lines[c+2:])
-            break
-        key,value = line.split(b":", 1)
-        if key.strip().lower() == b"host":
-            host = value.strip().decode()
-            continue # Don't add Host header to the headers, this will cause issues
-        headers[key.strip().decode()] = value.decode()
-    if not host: # TODO: remove this constraint, especially when HTTP2 is supported in the future
+def _as_bytes(body) -> Optional[bytes]:
+    if body is None or body == [] or body == "":
         return None
+    if isinstance(body, bytes):
+        return body
+    if isinstance(body, str):
+        return body.encode("utf-8", "surrogateescape")
+    return bytes(body)
 
-    url = f"{scheme}://{host}{path}"
-    return Request(method=method,url=url,headers=headers,body=body,host=host,version=version)
-
-def manual_request(scheme,method,host,url,version,headers,body):
-    return Request(method=method,url=url,headers=headers,body=body,host=host,version=version)
-
-def requests_request(request):
-    if request.data == []:
-        request.data=None
-    return Request(method=request.method,url=request.url,headers=request.headers,body=request.data)
 
 class Request:
-
-    def __init__(self, method=None, url=None, headers=None, body=None,host=None,version=None,sni=None):
+    def __init__(self, method="GET", url="", headers=None, body=None, host=None,
+                 version="HTTP/1.1", scheme=None, sni=None,
+                 transport: Optional[Transport] = None, framing="auto"):
+        if framing not in ("auto", "preserve"):
+            raise ValueError("framing must be auto or preserve")
+        self.raw_transfer_encoded = False
+        self.framing = framing
         self.method = method
         self.url = url
-        self.sni = sni
-        self.script=None
-        if isinstance(headers,dict):
-            new_headers = Headers()
-            for k,v in headers.items():
-                new_headers[k] = v
-            headers=new_headers
-        self._headers = headers or Headers()
-        self._cookies = self._headers.get("cookie")
-        self.body = body
-        self.host=host or self.url.split("/")[2]
-        if version == "HTTP/2": # TODO: remove this constraint when requests gets support for HTTP2
-            version = "HTTP/1.1" 
+        self.headers = headers if isinstance(headers, Headers) else Headers(headers)
+        self.body = _as_bytes(body)
+        parts = urlsplit(url) if url else None
+        self.host = host or (parts.netloc if parts else None)
+        self.scheme = scheme or (parts.scheme if parts else "https")
+        # Transports decide whether they support the requested version.
         self.version = version or "HTTP/1.1"
-        self.session_lock = Lock()
-        self.session_count = 0
-        self.sessions = [requests.Session()]
+        # TLS SNI override; None means "derive it from the URL host as usual".
+        self.sni = sni
+        self.transport: Transport = transport or _DEFAULT_TRANSPORT
 
-    def copy(self):
-        r2 = Request(method=self.method,url=self.url,headers=self.headers,body=self.body,host=self.host,version=self.version,sni=self.sni)
-        r2.sessions=self.sessions
-        return r2
-
+    # -- cookies (parsed from the Cookie header) ------------------------------
     @property
-    def headers(self):
-        new_headers = Headers()
-        for k,v in self._headers._headers.items():
-            new_headers._headers[k] = v.copy()
-        return new_headers
+    def cookies(self) -> dict:
+        out: dict[str, str] = {}
+        raw = self.headers.get("Cookie", "")
+        for chunk in raw.split(";"):
+            chunk = chunk.strip()
+            if "=" in chunk:
+                k, v = chunk.split("=", 1)
+                out[k.strip()] = v
+        return out
 
-    @property
-    def cookies(self):
-        """Parse cookies from the Cookie header."""
-        cookie_header = self._headers.get("Cookie", "")
-        cookies = {}
-        if cookie_header:
-            for cookie in cookie_header.split(";"):
-                if "=" in cookie:
-                    key, value = cookie.strip().split("=", 1)
-                    cookies[key] = value
-        return cookies
+    def cookie_pairs(self) -> list[tuple[str, str]]:
+        pairs = []
+        raw = self.headers.get("Cookie", "")
+        for chunk in raw.split(";"):
+            chunk = chunk.strip()
+            if "=" in chunk:
+                k, v = chunk.split("=", 1)
+                pairs.append((k.strip(), v))
+        return pairs
+
+    # -- lifecycle ------------------------------------------------------------
+    def copy(self) -> "Request":
+        r = Request(method=self.method, url=self.url, headers=self.headers.copy(),
+                    body=self.body, host=self.host, version=self.version,
+                    scheme=self.scheme, sni=self.sni, transport=self.transport, framing=self.framing)
+        r.raw_transfer_encoded = self.raw_transfer_encoded
+        return r
+
+    def send(self, insertions=None, **kwargs):
+        """Apply *insertions* to a copy and dispatch it through the transport."""
+        from .insertion import apply_insertions  # avoid import cycle
+        req = apply_insertions(self, insertions) if insertions else self.copy()
+        return self.transport.send(req, **kwargs)
+
+    def __str__(self) -> str:
+        line = f"{self.method} {self.url} {self.version}"
+        head = "".join(f"{k}: {v}\n" for k, v in self.headers.items())
+        body = self.body.decode("utf-8", "surrogateescape") if self.body else ""
+        host_line = "" if "Host" in self.headers else f"Host: {self.host}\n"
+        return f"{line}\n{host_line}{head}\n{body}"
+
+    def __repr__(self) -> str:
+        return f"<Request {self.method} {self.url}>"
 
 
-    def __str__(self):
-        """String representation of the HTTP request."""
-        request_line = f"{self.method} {self.url} HTTP/1.1"
-        headers = "\n".join(f"{k}: {v}" for k, v in self._headers.items())
-        if headers:
-            headers += "\n"
-        body = self.body or b""
-        return remove_placeholders(f"{request_line}\nHost: {self.host}\n{headers}\n{body.decode()}")
+_DEFAULT_TRANSPORT = RequestsTransport()
 
-    def send(self, method=None,url=None,headers=None,data=None, insertions=None,debug=False,**kwargs):
-        """Send the HTTP request using the requests library."""
-        response = None
-        error = b""
-        request = self.copy()
-        if insertions is not None:
-            for insertion in insertions:
-                request = insertion.insert_request(request)
 
-        HTTPConnection._http_vsn_str = request.version # TODO: This will not work great if fuzzing the version string. Please make modifications here whenever HTTP2 support is launched.
+def set_default_transport(transport: Transport) -> None:
+    global _DEFAULT_TRANSPORT
+    _DEFAULT_TRANSPORT = transport
 
-        request = remove_placeholders(request) # Removes any custom placeholders in the request
-        sni = request.sni
-        self.session_lock.acquire()
-        session = self.sessions[self.session_count]
-        self.session_count+=1
-        if self.session_count >= len(self.sessions):
-            self.session_count=0
-        if getattr(session, "_httpinsert_sni", None) != sni: # Make the session SNI-aware, re-mounting only when the SNI changes
-            if sni:
-                session.mount("https://", SNIAdapter(server_hostname=sni))
-            else:
-                session.mount("https://", HTTPAdapter()) # Reset to the default adapter
-            session._httpinsert_sni = sni
-        self.session_lock.release()
-        body = data or request.body
-        if not body:
-            body = None
-        req = requests.Request(
-                method=method or request.method,
-                url=url or request.url,
-                data=body
-                )
-        prepped=req.prepare()
-        prepped.method = req.method # Prevent method normalization
-        prepped.url = req.url # Prevent URL normalization
-        prepped.headers = request.headers or self.headers # Prevent normalization of headers and header additions
-        # TODO: check requests handling of Transfer-Encoding, do we need to look deeper into that?
-        if body and prepped.headers.get("Content-Length") is None: # Repairing Content-Length if no custom Content-Length header is set
-            prepped.headers = prepped.headers.copy() # Ensuring original headers are untouched
-            prepped.headers['Content-Length']= len(body)
-        start_time = time.perf_counter()
-        try:
-            response=session.send(prepped,**kwargs)
-            response_time = (time.perf_counter() - start_time)*1000
-        except Exception as e:
-            response_time = (time.perf_counter() - start_time)*1000
-            error = e
 
-        return response,response_time,error
+# -- constructors ------------------------------------------------------------
+def raw_request(scheme: str, data: bytes, transport: Optional[Transport] = None,
+                sni: Optional[str] = None, framing="auto") -> Optional["Request"]:
+    """Parse a raw HTTP/1.x request (as captured by a proxy) into a Request."""
+    if isinstance(data, str):
+        data = data.encode("utf-8", "surrogateescape")
+    # Split the envelope first; body bytes must never undergo newline conversion.
+    import re
+    separator = re.search(br"\r?\n\r?\n", data)
+    envelope = data[:separator.start()] if separator else data
+    body = data[separator.end():] if separator else None
+    lines = envelope.replace(b"\r\n", b"\n").split(b"\n")
+    method, path, version = lines[0].decode("latin-1").split()
+    headers = Headers()
+    host = None
+    for line in lines[1:]:
+        key, _, value = line.partition(b":")
+        key_s = key.strip().decode("latin-1")
+        value_s = value.strip().decode("latin-1")
+        if key_s.lower() == "host":
+            host = value_s
+        headers.add(key_s, value_s)
+    if host is None:
+        return None
+    url = path if path.startswith(("http://", "https://")) else f"{scheme}://{host}{path}"
+    request = Request(method=method, url=url, headers=headers, body=body, host=host,
+                      version=version, scheme=scheme, sni=sni, transport=transport, framing=framing)
+    request.raw_transfer_encoded = "Transfer-Encoding" in headers
+    return request
+
+
+
+def requests_request(request, transport: Optional[Transport] = None) -> "Request":
+    """Adapt a ``requests.Request`` / ``PreparedRequest`` into our Request."""
+    body = getattr(request, "data", None)
+    if body in (None, []):
+        body = getattr(request, "body", None)
+    return Request(method=request.method, url=request.url, headers=request.headers,
+                   body=body, transport=transport)
+
+
+def manual_request(scheme, method, host, url, version, headers, body,
+                   transport: Optional[Transport] = None,
+                   sni: Optional[str] = None) -> "Request":
+    return Request(method=method, url=url, headers=headers, body=body, host=host,
+                   version=version, scheme=scheme, sni=sni, transport=transport)
